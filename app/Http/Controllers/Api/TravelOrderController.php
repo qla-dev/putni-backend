@@ -41,6 +41,7 @@ class TravelOrderController extends Controller
                 'departure_time',
                 'total_hours',
                 'balance_to_pay',
+                'premium_receipt_images',
             ])
             ->selectRaw("COALESCE({$expenseCountSql}, 0) as receipt_count")
             ->latest();
@@ -113,15 +114,22 @@ class TravelOrderController extends Controller
             fn (mixed $expense): bool => is_array($expense) && ($expense['id'] ?? null) === $validated['expenseId']
         ), 422, 'Receipt expense does not exist.');
 
+        $existingImage = collect($order->receipt_images ?? [])->first(
+            fn (mixed $image): bool => is_array($image) && ($image['id'] ?? null) === $validated['id']
+        );
+        $limit = $order->premium_receipt_images ? 20 : 10;
+        if (! $existingImage && count($this->serializedReceiptImages($order)) >= $limit) {
+            throw ValidationException::withMessages([
+                'image' => ["Putni nalog može imati najviše {$limit} slika."],
+            ]);
+        }
+
         /** @var UploadedFile $file */
         $file = $request->file('image');
         $storedUri = $this->storeUploadedReceiptImage($file);
         $images = collect($order->receipt_images ?? [])
             ->reject(fn (mixed $image): bool => is_array($image) && ($image['id'] ?? null) === $validated['id'])
             ->values();
-        $existingImage = collect($order->receipt_images ?? [])->first(
-            fn (mixed $image): bool => is_array($image) && ($image['id'] ?? null) === $validated['id']
-        );
         if (is_array($existingImage)) $this->deleteStoredReceiptImage($existingImage['imageUri'] ?? null);
         $image = [
             'id' => $validated['id'],
@@ -294,6 +302,7 @@ class TravelOrderController extends Controller
             'dinnerIncluded' => ['sometimes', 'nullable', 'boolean'],
             'hotelIncluded' => ['sometimes', 'nullable', 'boolean'],
             'residenceDistanceKm' => ['sometimes', 'nullable', 'numeric', 'min:0'],
+            'premiumReceiptImages' => ['sometimes', 'boolean'],
             'expenses' => [$partial ? 'sometimes' : 'present', 'array'],
             'expenses.*.id' => ['required', 'string', 'max:100'],
             'expenses.*.category' => ['required', 'string', 'max:100'],
@@ -321,7 +330,7 @@ class TravelOrderController extends Controller
             'expenses.*.items.*.unitPrice' => ['required', 'numeric', 'min:0'],
             'expenses.*.items.*.total' => ['required', 'numeric', 'min:0'],
             'expenses.*.items.*.vatRate' => ['sometimes', 'numeric', 'min:0'],
-            'receiptImages' => ['sometimes', 'array', 'max:100'],
+            'receiptImages' => ['sometimes', 'array', 'max:20'],
             'receiptImages.*.id' => ['required', 'string', 'max:100'],
             'receiptImages.*.expenseId' => ['required', 'string', 'max:100'],
             'receiptImages.*.imageUri' => ['sometimes', 'nullable', 'string', 'max:2048'],
@@ -334,6 +343,16 @@ class TravelOrderController extends Controller
             'notes' => ['sometimes', 'nullable', 'string', 'max:5000'],
             'approvedBy' => ['sometimes', 'nullable', 'string', 'max:255'],
         ]);
+
+        if (array_key_exists('receiptImages', $data)) {
+            $isPremium = (bool) ($data['premiumReceiptImages'] ?? $existingOrder?->premium_receipt_images ?? false);
+            $limit = $isPremium ? 20 : 10;
+            if (count($data['receiptImages']) > $limit) {
+                throw ValidationException::withMessages([
+                    'receiptImages' => ["Putni nalog može imati najviše {$limit} slika."],
+                ]);
+            }
+        }
 
         // Laravel converts empty strings to null; keep database values as empty
         // strings while company details are intentionally unfinished.
@@ -384,6 +403,7 @@ class TravelOrderController extends Controller
             'residenceDistanceKm' => 'residence_distance_km',
             'totalExpensesCost' => 'total_expenses_cost',
             'receiptImages' => 'receipt_images',
+            'premiumReceiptImages' => 'premium_receipt_images',
             'advancementPaid' => 'advancement_paid',
             'grandTotal' => 'grand_total',
             'balanceToPay' => 'balance_to_pay',

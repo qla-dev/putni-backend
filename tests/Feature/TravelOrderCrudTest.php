@@ -46,6 +46,83 @@ class TravelOrderCrudTest extends TestCase
         $this->assertDatabaseCount('travel_orders', 0);
     }
 
+    public function test_premium_receipt_image_limit_is_persisted_and_enforced(): void
+    {
+        $user = User::factory()->create();
+        $token = $user->createToken('test')->plainTextToken;
+        $payload = $this->payload();
+        $payload['expenses'] = [[
+            'id' => 'receipt-1',
+            'category' => 'Smještaj',
+            'description' => 'Hotel',
+            'vendor' => null,
+            'receiptNumber' => null,
+            'date' => '2026-07-20',
+            'amountInEur' => 0,
+            'paymentMethod' => 'Kartica',
+        ]];
+        $payload['receiptImages'] = array_map(
+            fn (int $index): array => [
+                'id' => "image-{$index}",
+                'expenseId' => 'receipt-1',
+                'imageData' => "image-data-{$index}",
+            ],
+            range(1, 11),
+        );
+
+        $this->withToken($token)
+            ->postJson('/api/travel-orders', $payload)
+            ->assertUnprocessable()
+            ->assertJsonValidationErrors('receiptImages');
+
+        array_pop($payload['receiptImages']);
+        $this->withToken($token)
+            ->postJson('/api/travel-orders', $payload)
+            ->assertCreated()
+            ->assertJsonPath('data.order.premiumReceiptImages', false);
+
+        $upload = [
+            'id' => 'image-11',
+            'expenseId' => 'receipt-1',
+            'image' => UploadedFile::fake()->image('receipt.png'),
+        ];
+        $this->withToken($token)
+            ->post('/api/travel-orders/order-client-1/receipt-images', $upload, ['Accept' => 'application/json'])
+            ->assertUnprocessable()
+            ->assertJsonValidationErrors('image');
+
+        $this->withToken($token)
+            ->patchJson('/api/travel-orders/order-client-1', ['premiumReceiptImages' => true])
+            ->assertOk()
+            ->assertJsonPath('data.premiumReceiptImages', true);
+
+        $response = $this->withToken($token)
+            ->post('/api/travel-orders/order-client-1/receipt-images', $upload, ['Accept' => 'application/json'])
+            ->assertCreated();
+        $path = parse_url($response->json('data.imageUri'), PHP_URL_PATH);
+        File::delete(public_path(ltrim((string) $path, '/')));
+
+        $this->assertDatabaseHas('travel_orders', [
+            'client_id' => 'order-client-1',
+            'premium_receipt_images' => true,
+        ]);
+
+        $this->withToken($token)
+            ->getJson('/api/travel-orders/order-client-1')
+            ->assertOk()
+            ->assertJsonPath('data.premiumReceiptImages', true);
+
+        $this->withToken($token)
+            ->getJson('/api/travel-orders')
+            ->assertOk()
+            ->assertJsonPath('data.0.premiumReceiptImages', true);
+
+        $this->withToken($token)
+            ->getJson('/api/travel-orders/order-client-1/receipt-images')
+            ->assertOk()
+            ->assertJsonCount(11, 'data');
+    }
+
     public function test_user_without_credits_cannot_create_an_order(): void
     {
         $user = User::factory()->create(['ai_order_credits' => 0]);

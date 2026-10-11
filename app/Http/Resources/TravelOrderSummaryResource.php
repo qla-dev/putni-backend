@@ -21,6 +21,7 @@ class TravelOrderSummaryResource extends JsonResource
             'totalHours' => $this->total_hours,
             'balanceToPay' => $this->balance_to_pay,
             'receiptCount' => (int) ($this->receipt_count ?? 0),
+            'premiumReceiptImages' => $this->premium_receipt_images,
         ];
     }
 }

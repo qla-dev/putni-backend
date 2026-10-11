@@ -70,6 +70,7 @@ class TravelOrderResource extends JsonResource
             'hotelIncluded' => $this->hotel_included,
             'residenceDistanceKm' => $this->residence_distance_km,
             'expenses' => $expenses,
+            'premiumReceiptImages' => $this->premium_receipt_images,
             'totalExpensesCost' => $this->total_expenses_cost,
             'advancementPaid' => $this->advancement_paid,
             'grandTotal' => $this->grand_total,
