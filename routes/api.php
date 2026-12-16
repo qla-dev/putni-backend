@@ -16,6 +16,24 @@ Route::get('health', fn () => response()->json([
     'timestamp' => now()->toIso8601String(),
 ]));
 
+// Empty Expo Updates v1 response for staging connectivity checks.
+Route::get('ota/manifest', function (\Illuminate\Http\Request $request) {
+    $headers = ['Cache-Control' => 'no-store'];
+    if ($request->header('expo-protocol-version') !== '1') {
+        return response('', 400, $headers);
+    }
+    if ($request->header('x-putni-ota-channel') !== 'staging'
+        || $request->header('expo-runtime-version') !== '1.0.3-selfhost-staging.1'
+        || !in_array($request->header('expo-platform'), ['android', 'ios'], true)) {
+        return response('', 404, $headers);
+    }
+
+    return response()->noContent(204, $headers + [
+        'expo-protocol-version' => '1',
+        'expo-sfv-version' => '0',
+    ]);
+});
+
 Route::prefix('auth')->group(function () {
     Route::post('google', [AuthController::class, 'google']);
     Route::post('apple', [AuthController::class, 'apple']);
