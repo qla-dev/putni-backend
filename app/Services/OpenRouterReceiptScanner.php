@@ -37,6 +37,7 @@ class OpenRouterReceiptScanner
             $userPrompt = 'Read this transport ticket. Departure, departure country, destination, destination country, departureDateTime, arrivalDateTime, and travel date are required when visible.';
         }
 
+        $systemPrompt .= ' Preserve separately printed discounts as items with the printed label, positive quantity, negative unitPrice and negative total. Do not add a discount line for a saving already included in the item price. Read the final printed receipt amounts after discounts without subtracting discounts again.';
         $systemPrompt .= ' Set isReceipt to true only when the image really shows a receipt, invoice, proof of payment, or the requested travel ticket. For any other image set isReceipt to false and do not invent document data.';
         $userPrompt .= ' You must determine isReceipt. If this is not a receipt or the requested ticket, return isReceipt=false.';
         $payload = $this->requestPayload($images, $isAirTicket, $systemPrompt, $userPrompt);

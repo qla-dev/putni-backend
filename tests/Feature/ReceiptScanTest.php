@@ -50,6 +50,27 @@ class ReceiptScanTest extends TestCase
         $this->assertDatabaseCount('ai_calls', 1);
     }
 
+    public function test_scanned_discounts_keep_their_sign_and_the_printed_total(): void
+    {
+        config(['services.openrouter.api_key' => 'test', 'services.openrouter.url' => 'https://openrouter.test/chat/completions']);
+        $scan = $this->scanResult();
+        $scan['items'] = [
+            ['name' => 'Ručak', 'quantity' => 1, 'unitPrice' => 11, 'total' => 11, 'vatRate' => 25],
+            ['name' => 'Popust', 'quantity' => 1, 'unitPrice' => -1, 'total' => -1, 'vatRate' => 25],
+        ];
+        Http::fake(['openrouter.test/*' => Http::response([
+            'choices' => [['message' => ['content' => json_encode($scan)]]],
+        ])]);
+        Sanctum::actingAs(User::factory()->create());
+        $this->postJson('/api/receipt-scans', [
+            'images' => [['base64' => 'abc', 'mimeType' => 'image/jpeg']],
+        ])->assertOk()
+            ->assertJsonPath('data.items.1.unitPrice', -1)
+            ->assertJsonPath('data.items.1.total', -1)
+            ->assertJsonPath('data.subtotal', 10)
+            ->assertJsonPath('data.total', 12.5);
+    }
+
     public function test_invalid_ai_output_is_retried_twice_and_every_response_is_saved(): void
     {
         config([

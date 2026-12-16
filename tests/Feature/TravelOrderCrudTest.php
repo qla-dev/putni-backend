@@ -46,6 +46,46 @@ class TravelOrderCrudTest extends TestCase
         $this->assertDatabaseCount('travel_orders', 0);
     }
 
+    public function test_discount_lines_survive_creation_and_subsequent_full_expense_updates(): void
+    {
+        $user = User::factory()->create();
+        $this->withToken($user->createToken('test')->plainTextToken);
+        $payload = $this->payloadWithImages(1);
+        $expense = $payload['expenses'][0];
+        $expense['amountInEur'] = $expense['originalAmount'] = $expense['subtotal'] = 8.55;
+        $expense['items'] = [
+            ['name' => 'Stavka', 'quantity' => 1, 'unitPrice' => 10, 'total' => 10],
+            ['name' => 'KORTING 40%', 'quantity' => 1, 'unitPrice' => -0.88, 'total' => -0.88],
+            ['name' => 'Popust', 'quantity' => 1, 'unitPrice' => -0.06, 'total' => -0.06],
+            ['name' => 'Popust', 'quantity' => 1, 'unitPrice' => -0.30, 'total' => -0.30],
+            ['name' => 'Popust', 'quantity' => 1, 'unitPrice' => -0.21, 'total' => -0.21],
+        ];
+        $payload['expenses'] = [$expense];
+        $this->postJson('/api/travel-orders', $payload)->assertCreated()
+            ->assertJsonPath('data.order.expenses.0.items.1.unitPrice', -0.88)
+            ->assertJsonPath('data.order.expenses.0.originalAmount', 8.55);
+
+        $uri = '/api/travel-orders/order-client-1';
+        $next = $this->payloadWithImages(1)['expenses'][0];
+        $next['id'] = 'receipt-2';
+        $this->patchJson($uri, ['expenses' => [$expense, $next]])->assertOk();
+        $this->getJson($uri)->assertOk()->assertJsonCount(2, 'data.expenses')
+            ->assertJsonPath('data.expenses.0.items.4.total', -0.21)
+            ->assertJsonPath('data.expenses.0.amountInEur', 8.55);
+
+        $invalid = $expense;
+        $invalid['items'][1]['total'] = 0.88;
+        $this->patchJson($uri, ['expenses' => [$invalid]])->assertUnprocessable()
+            ->assertJsonValidationErrors('expenses.0.items.1.total');
+
+        $expense['amountInEur'] = $expense['originalAmount'] = $expense['subtotal'] = -1;
+        $expense['items'][1]['quantity'] = -1;
+        $this->patchJson($uri, ['expenses' => [$expense]])->assertUnprocessable()
+            ->assertJsonValidationErrors(['expenses.0.amountInEur', 'expenses.0.originalAmount',
+                'expenses.0.subtotal', 'expenses.0.items.1.quantity']);
+        $this->getJson($uri)->assertJsonCount(2, 'data.expenses');
+    }
+
     public function test_premium_receipt_image_limit_is_persisted_and_enforced(): void
     {
         $user = User::factory()->create();

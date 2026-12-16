@@ -378,8 +378,10 @@ class TravelOrderController extends Controller
             'expenses.*.items' => ['sometimes', 'array'],
             'expenses.*.items.*.name' => ['required', 'string', 'max:500'],
             'expenses.*.items.*.quantity' => ['required', 'numeric', 'min:0'],
-            'expenses.*.items.*.unitPrice' => ['required', 'numeric', 'min:0'],
-            'expenses.*.items.*.total' => ['required', 'numeric', 'min:0'],
+            // Scanners return discounts as signed lines. The receipt amounts
+            // above already include them and must remain nonnegative.
+            'expenses.*.items.*.unitPrice' => ['required', 'numeric'],
+            'expenses.*.items.*.total' => ['required', 'numeric'],
             'expenses.*.items.*.vatRate' => ['sometimes', 'numeric', 'min:0'],
             'receiptImages' => ['sometimes', 'array', 'max:'.TravelOrder::PREMIUM_IMAGE_LIMIT],
             'receiptImages.*.id' => ['required', 'string', 'max:100'],
@@ -404,6 +406,15 @@ class TravelOrderController extends Controller
             $data['companyOib'] ??= '';
         }
         if (array_key_exists('expenses', $data)) {
+            foreach ($data['expenses'] as $index => $expense) {
+                foreach ($expense['items'] ?? [] as $line => $item) {
+                    if (($item['unitPrice'] < 0) !== ($item['total'] < 0)) {
+                        throw ValidationException::withMessages([
+                            "expenses.$index.items.$line.total" => ['Jedinična cijena i iznos popusta moraju imati isti predznak.'],
+                        ]);
+                    }
+                }
+            }
             $data['expenses'] = array_map(
                 fn (array $expense): array => $this->ensureTicketHasItem($expense),
                 $data['expenses'],
