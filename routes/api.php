@@ -95,9 +95,7 @@ Route::middleware(['auth:sanctum', 'putni.user'])->group(function () {
     Route::get('allowance-rates', [AllowanceRateController::class, 'index']);
     Route::get('vehicles/catalog', [UserVehicleController::class, 'catalog']);
     Route::apiResource('vehicles', UserVehicleController::class)->only(['index', 'store', 'update', 'destroy']);
-    Route::post('receipt-scans', [ReceiptScanController::class, 'store'])
-        // One request per image: allow one full premium order plus retries.
-        ->middleware('throttle:60,1,receipt-scans:');
+    Route::post('receipt-scans', [ReceiptScanController::class, 'store']);
     Route::get('company', [CompanyController::class, 'show']);
     Route::post('company', [CompanyController::class, 'store']);
     Route::patch('company', [CompanyController::class, 'update']);

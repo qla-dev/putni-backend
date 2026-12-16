@@ -597,7 +597,8 @@ class TravelOrderCrudTest extends TestCase
         ]];
         $this->withToken($token)->postJson('/api/travel-orders', $payload)->assertCreated();
 
-        $response = $this->withToken($token)->post('/api/travel-orders/order-client-1/receipt-images', [
+        $endpoint = '/api/travel-orders/order-client-1/receipt-images';
+        $response = $this->withToken($token)->post($endpoint.'?thumbnails=1', [
             'id' => 'uploaded-image',
             'expenseId' => 'receipt-1',
             'image' => UploadedFile::fake()->image('receipt.png', 2200, 1600),
@@ -613,6 +614,12 @@ class TravelOrderCrudTest extends TestCase
         $absolutePath = public_path(ltrim((string) $path, '/'));
         $this->assertFileExists($absolutePath);
         $this->assertLessThanOrEqual(350 * 1024, File::size($absolutePath));
+        $hash = hash_file('sha256', $absolutePath);
+        $preview = $response->json('data.thumbnailUri');
+        $this->assertSame(substr($path, 0, -4).'-thumb.jpg', $preview);
+        $previewPath = public_path($preview);
+        $this->assertSame([160, 160], array_slice(getimagesize($previewPath), 0, 2));
+        File::delete($previewPath);
 
         $this->withToken($token)
             ->getJson('/api/travel-orders/order-client-1')
@@ -621,9 +628,35 @@ class TravelOrderCrudTest extends TestCase
         $this->withToken($token)
             ->getJson('/api/travel-orders/order-client-1/receipt-images')
             ->assertOk()
-            ->assertJsonPath('data.0.id', 'uploaded-image');
+            ->assertJsonPath('data.0.id', 'uploaded-image')
+            ->assertJsonMissingPath('data.0.thumbnailUri');
+        $this->assertFileDoesNotExist($previewPath);
+        $this->getJson($endpoint.'?thumbnails=1')->assertOk()
+            ->assertJsonPath('data.0.thumbnailUri', $preview)
+            ->assertJsonPath('data.0.imageUri', $path);
+        $this->assertFileExists($previewPath);
+        $this->assertSame($hash, hash_file('sha256', $absolutePath));
 
-        File::delete($absolutePath);
+        $this->deleteJson($endpoint.'/uploaded-image')->assertNoContent();
+        $this->assertFileDoesNotExist($absolutePath);
+        $this->assertFileDoesNotExist($previewPath);
+    }
+
+    public function test_embedded_receipts_get_small_previews_and_invalid_images_do_not_break_the_order(): void
+    {
+        $token = User::factory()->create()->createToken('test')->plainTextToken;
+        $payload = $this->payloadWithImages(2);
+        $encoded = base64_encode(UploadedFile::fake()->image('ticket.jpg', 600, 900)->get());
+        $payload['receiptImages'][0]['imageData'] = $encoded;
+        $this->withToken($token)->postJson('/api/travel-orders', $payload)->assertCreated();
+        $response = $this->getJson('/api/travel-orders/order-client-1/receipt-images?thumbnails=1')
+            ->assertOk()->assertJsonCount(2, 'data')
+            ->assertJsonPath('data.0.imageData', $encoded)
+            ->assertJsonMissingPath('data.1.thumbnailUri');
+        $preview = $response->json('data.0.thumbnailUri');
+        $this->assertStringStartsWith('data:image/jpeg;base64,', $preview);
+        $jpeg = base64_decode(explode(',', $preview, 2)[1], true);
+        $this->assertSame([160, 160], array_slice(getimagesizefromstring($jpeg), 0, 2));
     }
 
     private function payloadWithImages(int $count): array

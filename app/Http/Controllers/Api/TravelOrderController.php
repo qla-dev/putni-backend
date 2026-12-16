@@ -7,6 +7,7 @@ use App\Http\Resources\TravelOrderResource;
 use App\Http\Resources\TravelOrderSummaryResource;
 use App\Models\TravelOrder;
 use App\Models\User;
+use App\Services\ReceiptThumbnail;
 use App\Services\TravelOrderCredits;
 use Illuminate\Http\Request;
 use Illuminate\Http\UploadedFile;
@@ -20,7 +21,10 @@ use Throwable;
 
 class TravelOrderController extends Controller
 {
-    public function __construct(private readonly TravelOrderCredits $credits) {}
+    public function __construct(
+        private readonly TravelOrderCredits $credits,
+        private readonly ReceiptThumbnail $thumbnails,
+    ) {}
 
     public function index(Request $request)
     {
@@ -102,7 +106,12 @@ class TravelOrderController extends Controller
             ->where('client_id', $travelOrder)
             ->firstOrFail();
 
-        return response()->json(['data' => $this->serializedReceiptImages($order)]);
+        $images = $this->serializedReceiptImages($order);
+        if ($request->boolean('thumbnails')) {
+            $images = array_map($this->thumbnails->withThumbnail(...), $images);
+        }
+
+        return response()->json(['data' => $images]);
     }
 
     public function storeReceiptImage(Request $request, string $travelOrder)
@@ -137,6 +146,10 @@ class TravelOrderController extends Controller
             throw $exception;
         }
         $this->deleteStoredReceiptImage($replacedUri);
+
+        if ($request->boolean('thumbnails')) {
+            $image = $this->thumbnails->withThumbnail($image);
+        }
 
         return response()->json(['data' => $this->serializeReceiptImage($image)], 201);
     }
@@ -647,6 +660,10 @@ class TravelOrderController extends Controller
         $absolutePath = public_path(ltrim($path, '/'));
         if (File::exists($absolutePath)) {
             File::delete($absolutePath);
+        }
+        $preview = $this->thumbnails->previewPath($path);
+        if ($preview !== null) {
+            File::delete(public_path($preview));
         }
     }
 

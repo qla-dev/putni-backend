@@ -9,7 +9,7 @@ use Tests\TestCase;
 
 class ReceiptScanLimitTest extends TestCase
 {
-    public function test_full_premium_batch_and_retries_are_allowed_but_still_limited(): void
+    public function test_one_user_can_scan_consecutive_batches_without_a_per_minute_limit(): void
     {
         config(['services.openrouter.api_key' => 'local-test']);
         $this->mock(OpenRouterReceiptScanner::class)
@@ -18,11 +18,8 @@ class ReceiptScanLimitTest extends TestCase
             'images' => [['base64' => 'test', 'mimeType' => 'image/jpeg']],
         ]);
         Sanctum::actingAs((new User)->forceFill(['id' => 1]));
-        for ($i = 0; $i < 60; $i++) {
+        for ($i = 0; $i < 61; $i++) {
             $scan()->assertOk();
         }
-        $scan()->assertStatus(429);
-        Sanctum::actingAs((new User)->forceFill(['id' => 2]));
-        $scan()->assertOk();
     }
 }

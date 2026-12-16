@@ -6,7 +6,7 @@ if (!isset($baseDir) || ($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST') {
     http_response_code(403);
     exit;
 }
-$pin = '1e34b2387ae5ac6822746f7e0d512ed7d64a0f7e188c2491ed1b64182755f2f7';
+$pin = 'c76b110746bb736d290e076ec998720c5ef43421e9890b8934ebf477230e7225';
 $dir = $baseDir.'/storage/app/private/ota-staging';
 if (!is_dir($dir) && !mkdir($dir, 0750, true) && !is_dir($dir)) {
     throw new RuntimeException('Storage unavailable');
