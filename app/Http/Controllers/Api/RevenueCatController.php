@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Api;
 use App\Http\Controllers\Controller;
 use App\Http\Resources\UserResource;
 use App\Models\User;
+use App\Services\TravelOrderCredits;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
@@ -12,14 +13,12 @@ use Illuminate\Validation\Rule;
 
 class RevenueCatController extends Controller
 {
-    public function consumeCredit(Request $request)
+    public function consumeCredit(Request $request, TravelOrderCredits $credits)
     {
-        $user = DB::transaction(function () use ($request) {
+        $user = DB::transaction(function () use ($request, $credits) {
             /** @var User $user */
             $user = User::query()->lockForUpdate()->findOrFail($request->user()->id);
-            $creditAccount = User::query()->lockForUpdate()->findOrFail($user->creditAccount()->id);
-            abort_if($creditAccount->ai_order_credits < 1, 422, 'No AI order credits remain.');
-            $creditAccount->decrement('ai_order_credits');
+            $credits->prepayUpgradeCredit($user);
 
             return $user->refresh();
         });

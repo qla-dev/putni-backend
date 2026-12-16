@@ -20,6 +20,29 @@ local MySQL database named `putni_nalozi_testing`; run them with `php artisan te
 API routes are under `/api`, including `/api/auth/google`,
 `/api/auth/apple`, and `/api/travel-orders`.
 
+## Premium travel orders
+
+A standard order costs 1 credit and holds up to 10 receipt images. Creating
+an order with `premiumReceiptImages` set to `true` costs 5 credits in total
+and allows up to 50 images.
+
+To upgrade an existing order, send `PATCH /api/travel-orders/{clientId}`
+with `{"premiumReceiptImages":true}`. The backend deducts 4 additional credits
+from the same personal or shared balance used for order creation. Insufficient
+credits return HTTP 422 and leave the order unchanged. Repeating the upgrade
+is free. A later sync with `false` cannot undo a paid upgrade.
+
+New clients should send only the upgrade PATCH and read the updated balance
+from `GET /api/auth/me`. Android 1.0.3 build 16 first calls
+`POST /api/auth/credits/consume` four times. Each call prepays one credit.
+The backend tracks up to four outstanding credits per user and paying account.
+The next successful upgrade uses those credits and charges only the difference.
+These calls carry no order ID, so an interrupted sequence leaves the prepayment
+available for that user's next upgrade on the same account.
+
+Run the migration for `premium_upgrade_prepayments` before enabling the new
+backend. Existing premium orders receive the 50-image limit automatically.
+
 ## Dynamic exports
 
 Authenticated clients discover export options with `GET /api/exports` and

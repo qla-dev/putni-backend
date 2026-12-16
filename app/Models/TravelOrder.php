@@ -9,6 +9,18 @@ class TravelOrder extends Model
 {
     use HasFactory;
 
+    public const CREATION_CREDITS = 1;
+
+    public const PREMIUM_UPGRADE_CREDITS = 4;
+
+    public const STANDARD_IMAGE_LIMIT = 10;
+
+    public const PREMIUM_IMAGE_LIMIT = 50;
+
+    protected $attributes = [
+        'premium_receipt_images' => false,
+    ];
+
     protected $fillable = [
         'client_id',
         'order_number',
@@ -84,6 +96,11 @@ class TravelOrder extends Model
             'grand_total' => 'float',
             'balance_to_pay' => 'float',
         ];
+    }
+
+    public function receiptImageLimit(): int
+    {
+        return $this->premium_receipt_images ? self::PREMIUM_IMAGE_LIMIT : self::STANDARD_IMAGE_LIMIT;
     }
 
     public function user()

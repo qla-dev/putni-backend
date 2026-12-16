@@ -7,6 +7,7 @@ use App\Http\Resources\TravelOrderResource;
 use App\Http\Resources\TravelOrderSummaryResource;
 use App\Models\TravelOrder;
 use App\Models\User;
+use App\Services\TravelOrderCredits;
 use Illuminate\Http\Request;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\DB;
@@ -15,9 +16,12 @@ use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
 use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
+use Throwable;
 
 class TravelOrderController extends Controller
 {
+    public function __construct(private readonly TravelOrderCredits $credits) {}
+
     public function index(Request $request)
     {
         $limit = min(max((int) $request->integer('limit', 10), 1), 50);
@@ -111,37 +115,44 @@ class TravelOrderController extends Controller
             'expenseId' => ['required', 'string', 'max:100'],
             'image' => ['required', 'file', 'max:20480', $this->uploadedImageRule()],
         ]);
-        abort_unless(collect($order->expenses ?? [])->contains(
-            fn (mixed $expense): bool => is_array($expense) && ($expense['id'] ?? null) === $validated['expenseId']
-        ), 422, 'Receipt expense does not exist.');
-
-        $existingImage = collect($order->receipt_images ?? [])->first(
-            fn (mixed $image): bool => is_array($image) && ($image['id'] ?? null) === $validated['id']
-        );
-        $limit = $order->premium_receipt_images ? 20 : 10;
-        if (! $existingImage && count($this->serializedReceiptImages($order)) >= $limit) {
-            throw ValidationException::withMessages([
-                'image' => ["Putni nalog može imati najviše {$limit} slika."],
-            ]);
-        }
-
-        /** @var UploadedFile $file */
-        $file = $request->file('image');
-        $storedUri = $this->storeUploadedReceiptImage($file);
-        $images = collect($order->receipt_images ?? [])
-            ->reject(fn (mixed $image): bool => is_array($image) && ($image['id'] ?? null) === $validated['id'])
-            ->values();
-        if (is_array($existingImage)) $this->deleteStoredReceiptImage($existingImage['imageUri'] ?? null);
         $image = [
             'id' => $validated['id'],
             'expenseId' => $validated['expenseId'],
-            'imageUri' => $storedUri,
             'imageMimeType' => 'image/jpeg',
         ];
-        $images->push($image);
-        $order->update(['receipt_images' => $images->all()]);
+        // Reject invalid uploads before compression, then recheck under the lock
+        // so parallel uploads cannot overwrite each other or exceed the limit.
+        $this->attachReceiptImage($order, $image);
+        $image['imageUri'] = $this->storeUploadedReceiptImage($validated['image']);
+        try {
+            $replacedUri = DB::transaction(function () use ($order, $image) {
+                $locked = TravelOrder::query()->lockForUpdate()->findOrFail($order->id);
+                $replacedUri = $this->attachReceiptImage($locked, $image);
+                $locked->save();
+
+                return $replacedUri;
+            });
+        } catch (Throwable $exception) {
+            $this->deleteStoredReceiptImage($image['imageUri']);
+            throw $exception;
+        }
+        $this->deleteStoredReceiptImage($replacedUri);
 
         return response()->json(['data' => $this->serializeReceiptImage($image)], 201);
+    }
+
+    private function attachReceiptImage(TravelOrder $order, array $image): ?string
+    {
+        abort_unless(collect($order->expenses ?? [])->contains(
+            fn (mixed $expense): bool => is_array($expense) && ($expense['id'] ?? null) === $image['expenseId']
+        ), 422, 'Receipt expense does not exist.');
+
+        $images = collect($order->receipt_images ?? []);
+        $existing = $images->firstWhere('id', '===', $image['id']);
+        $order->receipt_images = $images->where('id', '!==', $image['id'])->values()->push($image)->all();
+        $this->validateReceiptCount($order, 'image');
+
+        return $existing['imageUri'] ?? null;
     }
 
     public function destroyReceiptImage(Request $request, string $travelOrder, string $imageId)
@@ -184,12 +195,13 @@ class TravelOrderController extends Controller
         [$order, $remainingCredits] = DB::transaction(function () use ($request, $data) {
             /** @var User $user */
             $user = User::query()->lockForUpdate()->findOrFail($request->user()->id);
-            $creditAccount = User::query()->lockForUpdate()->findOrFail($user->creditAccount()->id);
-            abort_if($creditAccount->ai_order_credits < 1, 422, 'No AI order credits remain.');
-            $order = $user->travelOrders()->create($data);
-            $creditAccount->decrement('ai_order_credits');
+            $order = $user->travelOrders()->make($data);
+            $this->validateReceiptCount($order);
+            $remaining = $this->credits->chargeCreation($user, $order->premium_receipt_images);
+            $order->save();
 
-            return [$order, (int) $creditAccount->refresh()->ai_order_credits];
+            // Mobile clients sync this response back on upgrade, including DB defaults.
+            return [$order->refresh(), $remaining];
         });
 
         return response()->json([
@@ -202,16 +214,25 @@ class TravelOrderController extends Controller
 
     public function update(Request $request, string $travelOrder)
     {
-        $order = $request->user()->travelOrders()
-            ->where('client_id', $travelOrder)
-            ->firstOrFail();
+        return DB::transaction(function () use ($request, $travelOrder) {
+            // Serialize retries so only one request can perform a paid upgrade.
+            $order = $request->user()->travelOrders()
+                ->where('client_id', $travelOrder)
+                ->lockForUpdate()
+                ->firstOrFail();
 
+            return $this->updateOrder($request, $order);
+        });
+    }
+
+    private function updateOrder(Request $request, TravelOrder $order): TravelOrderResource
+    {
         $expenseTraceId = (string) Str::uuid();
         if ($request->has('expenses')) {
             Log::info('Travel order expense update received', [
                 'trace_id' => $expenseTraceId,
                 'user_id' => $request->user()->id,
-                'travel_order_id' => $travelOrder,
+                'travel_order_id' => $order->client_id,
                 'stored_before' => $this->expenseLogSummary($order->expenses),
                 'incoming' => $this->expenseLogSummary($request->input('expenses')),
             ]);
@@ -219,33 +240,55 @@ class TravelOrderController extends Controller
         if ($request->has('receiptImages')) {
             Log::info('Travel order receipt image update received', [
                 'trace_id' => $expenseTraceId,
-                'travel_order_id' => $travelOrder,
+                'travel_order_id' => $order->client_id,
                 'stored_before_count' => count($order->receipt_images ?? []),
                 'incoming_count' => count((array) $request->input('receiptImages')),
             ]);
         }
 
         $data = $this->validated($request, true, $order);
-        $order->update($data);
+        // A stale full-order sync must never undo a paid upgrade.
+        if ($order->premium_receipt_images) {
+            unset($data['premium_receipt_images']);
+        }
+        $order->fill($data);
+        if (isset($data['receipt_images']) || isset($data['expenses'])) {
+            $this->validateReceiptCount($order);
+        }
+        if ($order->isDirty('premium_receipt_images') && $order->premium_receipt_images) {
+            $this->credits->chargeUpgrade($request->user());
+        }
+        $order->save();
         $order->refresh();
 
         if (array_key_exists('expenses', $data)) {
             Log::info('Travel order expense update persisted', [
                 'trace_id' => $expenseTraceId,
                 'user_id' => $request->user()->id,
-                'travel_order_id' => $travelOrder,
+                'travel_order_id' => $order->client_id,
                 'stored_after' => $this->expenseLogSummary($order->expenses),
             ]);
         }
         if (array_key_exists('receipt_images', $data)) {
             Log::info('Travel order receipt image update persisted', [
                 'trace_id' => $expenseTraceId,
-                'travel_order_id' => $travelOrder,
+                'travel_order_id' => $order->client_id,
                 'stored_after_count' => count($order->receipt_images ?? []),
             ]);
         }
 
         return new TravelOrderResource($order);
+    }
+
+    private function validateReceiptCount(TravelOrder $order, string $field = 'receiptImages'): void
+    {
+        // Older clients also store images directly on expenses.
+        $limit = $order->receiptImageLimit();
+        if (count($this->serializedReceiptImages($order)) > $limit) {
+            throw ValidationException::withMessages([
+                $field => ["Putni nalog može imati najviše {$limit} slika."],
+            ]);
+        }
     }
 
     public function destroy(Request $request, string $travelOrder)
@@ -338,7 +381,7 @@ class TravelOrderController extends Controller
             'expenses.*.items.*.unitPrice' => ['required', 'numeric', 'min:0'],
             'expenses.*.items.*.total' => ['required', 'numeric', 'min:0'],
             'expenses.*.items.*.vatRate' => ['sometimes', 'numeric', 'min:0'],
-            'receiptImages' => ['sometimes', 'array', 'max:20'],
+            'receiptImages' => ['sometimes', 'array', 'max:'.TravelOrder::PREMIUM_IMAGE_LIMIT],
             'receiptImages.*.id' => ['required', 'string', 'max:100'],
             'receiptImages.*.expenseId' => ['required', 'string', 'max:100'],
             'receiptImages.*.imageUri' => ['sometimes', 'nullable', 'string', 'max:2048'],
@@ -351,16 +394,6 @@ class TravelOrderController extends Controller
             'notes' => ['sometimes', 'nullable', 'string', 'max:5000'],
             'approvedBy' => ['sometimes', 'nullable', 'string', 'max:255'],
         ]);
-
-        if (array_key_exists('receiptImages', $data)) {
-            $isPremium = (bool) ($data['premiumReceiptImages'] ?? $existingOrder?->premium_receipt_images ?? false);
-            $limit = $isPremium ? 20 : 10;
-            if (count($data['receiptImages']) > $limit) {
-                throw ValidationException::withMessages([
-                    'receiptImages' => ["Putni nalog može imati najviše {$limit} slika."],
-                ]);
-            }
-        }
 
         // Laravel converts empty strings to null; keep database values as empty
         // strings while company details are intentionally unfinished.
@@ -564,9 +597,14 @@ class TravelOrderController extends Controller
 
         $relativeDirectory = 'uploads/receipts/'.now()->format('Y/m');
         $directory = public_path($relativeDirectory);
-        File::ensureDirectoryExists($directory, 0755, true);
+        // Concurrent first uploads of the month can create this folder together.
+        if (! File::isDirectory($directory) && ! File::makeDirectory($directory, 0755, true, true) && ! File::isDirectory($directory)) {
+            throw new \RuntimeException('Receipt directory could not be created.');
+        }
         $filename = Str::uuid()->toString().'.jpg';
-        File::put($directory.DIRECTORY_SEPARATOR.$filename, $encoded);
+        if (File::put($directory.DIRECTORY_SEPARATOR.$filename, $encoded) !== strlen($encoded)) {
+            throw new \RuntimeException('Receipt image could not be saved.');
+        }
 
         return '/'.$relativeDirectory.'/'.$filename;
     }

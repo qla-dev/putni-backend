@@ -50,25 +50,7 @@ class TravelOrderCrudTest extends TestCase
     {
         $user = User::factory()->create();
         $token = $user->createToken('test')->plainTextToken;
-        $payload = $this->payload();
-        $payload['expenses'] = [[
-            'id' => 'receipt-1',
-            'category' => 'Smještaj',
-            'description' => 'Hotel',
-            'vendor' => null,
-            'receiptNumber' => null,
-            'date' => '2026-07-20',
-            'amountInEur' => 0,
-            'paymentMethod' => 'Kartica',
-        ]];
-        $payload['receiptImages'] = array_map(
-            fn (int $index): array => [
-                'id' => "image-{$index}",
-                'expenseId' => 'receipt-1',
-                'imageData' => "image-data-{$index}",
-            ],
-            range(1, 11),
-        );
+        $payload = $this->payloadWithImages(11);
 
         $this->withToken($token)
             ->postJson('/api/travel-orders', $payload)
@@ -95,6 +77,7 @@ class TravelOrderCrudTest extends TestCase
             ->patchJson('/api/travel-orders/order-client-1', ['premiumReceiptImages' => true])
             ->assertOk()
             ->assertJsonPath('data.premiumReceiptImages', true);
+        $this->assertSame(75, $user->refresh()->ai_order_credits);
 
         $response = $this->withToken($token)
             ->post('/api/travel-orders/order-client-1/receipt-images', $upload, ['Accept' => 'application/json'])
@@ -121,6 +104,198 @@ class TravelOrderCrudTest extends TestCase
             ->getJson('/api/travel-orders/order-client-1/receipt-images')
             ->assertOk()
             ->assertJsonCount(11, 'data');
+    }
+
+    public function test_premium_creation_costs_five_and_allows_exactly_fifty_images(): void
+    {
+        $user = User::factory()->create(['ai_order_credits' => 5]);
+        $this->withToken($user->createToken('test')->plainTextToken);
+        $payload = $this->payloadWithImages(51);
+        $payload['premiumReceiptImages'] = true;
+        $this->postJson('/api/travel-orders', $payload)
+            ->assertUnprocessable()->assertJsonValidationErrors('receiptImages');
+        $this->assertSame(5, $user->refresh()->ai_order_credits);
+
+        array_pop($payload['receiptImages']);
+        $this->postJson('/api/travel-orders', $payload)
+            ->assertCreated()
+            ->assertJsonPath('data.remainingAiOrders', 0)
+            ->assertJsonPath('data.order.premiumReceiptImages', true);
+
+        $uri = '/api/travel-orders/order-client-1/receipt-images';
+        $upload = [
+            'id' => 'image-51',
+            'expenseId' => 'receipt-1',
+            'image' => UploadedFile::fake()->image('receipt.png'),
+        ];
+        $this->post($uri, $upload, ['Accept' => 'application/json'])
+            ->assertUnprocessable()->assertJsonValidationErrors('image');
+
+        $upload['id'] = 'image-50';
+        $response = $this->post($uri, $upload, ['Accept' => 'application/json'])->assertCreated();
+        File::delete(public_path(ltrim($response->json('data.imageUri'), '/')));
+        $this->getJson($uri)->assertOk()->assertJsonCount(50, 'data');
+        $this->assertSame(0, $user->refresh()->ai_order_credits);
+    }
+
+    public function test_upgrade_costs_four_once_even_with_retries_and_stale_updates(): void
+    {
+        $user = User::factory()->create(['ai_order_credits' => 5]);
+        $this->withToken($user->createToken('test')->plainTextToken);
+        $this->postJson('/api/travel-orders', $this->payloadWithImages(10))
+            ->assertCreated()->assertJsonPath('data.remainingAiOrders', 4);
+
+        $uri = '/api/travel-orders/order-client-1';
+        $upgrade = ['premiumReceiptImages' => true];
+        $this->patchJson($uri, $upgrade + ['receiptImages' => $this->payloadWithImages(51)['receiptImages']])
+            ->assertUnprocessable()->assertJsonValidationErrors('receiptImages');
+        $this->assertSame(4, $user->refresh()->ai_order_credits);
+
+        $this->patchJson($uri, $upgrade + ['receiptImages' => $this->payloadWithImages(49)['receiptImages']])
+            ->assertOk()->assertJsonPath('data.premiumReceiptImages', true);
+        $this->assertSame(0, $user->refresh()->ai_order_credits);
+        $this->patchJson($uri, ['premiumReceiptImages' => false, 'notes' => 'Updated'])
+            ->assertOk()->assertJsonPath('data.premiumReceiptImages', true);
+        $this->patchJson($uri, $upgrade)
+            ->assertOk()->assertJsonPath('data.premiumReceiptImages', true);
+
+        $response = $this->post($uri.'/receipt-images', [
+            'id' => 'image-50',
+            'expenseId' => 'receipt-1',
+            'image' => UploadedFile::fake()->image('receipt.png'),
+        ], ['Accept' => 'application/json'])->assertCreated();
+        File::delete(public_path(ltrim($response->json('data.imageUri'), '/')));
+        $this->getJson($uri.'/receipt-images')->assertOk()->assertJsonCount(50, 'data');
+        $this->assertSame(0, $user->refresh()->ai_order_credits);
+    }
+
+    public function test_insufficient_credits_cannot_create_or_upgrade_a_premium_order(): void
+    {
+        $user = User::factory()->create(['ai_order_credits' => 4]);
+        $this->withToken($user->createToken('test')->plainTextToken);
+        $this->postJson('/api/travel-orders', $this->payload() + ['premiumReceiptImages' => true])
+            ->assertUnprocessable();
+        $this->assertDatabaseCount('travel_orders', 0);
+        $this->assertSame(4, $user->refresh()->ai_order_credits);
+
+        $this->postJson('/api/travel-orders', $this->payload())->assertCreated();
+        $this->patchJson('/api/travel-orders/order-client-1', [
+            'premiumReceiptImages' => true,
+            'receiptImages' => $this->payloadWithImages(11)['receiptImages'],
+        ])->assertUnprocessable();
+        $order = TravelOrder::query()->sole();
+        $this->assertFalse($order->premium_receipt_images);
+        $this->assertEmpty($order->receipt_images);
+        $this->assertSame(3, $user->refresh()->ai_order_credits);
+    }
+
+    public function test_android_build_16_prepays_four_credits_then_syncs_the_full_order(): void
+    {
+        $user = User::factory()->create(['ai_order_credits' => 5]);
+        $this->withToken($user->createToken('android')->plainTextToken);
+        $payload = $this->payloadWithImages(10);
+        $order = $this->postJson('/api/travel-orders', $payload)
+            ->assertCreated()->assertJsonPath('data.remainingAiOrders', 4)
+            ->json('data.order');
+
+        foreach ([3, 2, 1, 0] as $remaining) {
+            $this->post('/api/auth/credits/consume', [], ['Accept' => 'application/json'])
+                ->assertOk()->assertJsonPath('data.user.remainingAiOrders', $remaining);
+        }
+        $this->assertSame(0, $user->refresh()->ai_order_credits);
+        $this->assertDatabaseHas('premium_upgrade_prepayments', [
+            'user_id' => $user->id, 'account_id' => $user->id, 'credits' => 4,
+        ]);
+
+        $uri = '/api/travel-orders/order-client-1';
+        $order['premiumReceiptImages'] = true;
+        $this->patchJson($uri, $order)->assertOk()->assertJsonPath('data.premiumReceiptImages', true);
+        $this->patchJson($uri, $order)->assertOk()->assertJsonPath('data.premiumReceiptImages', true);
+        $this->assertDatabaseCount('premium_upgrade_prepayments', 0);
+        app('auth')->forgetGuards();
+        $this->getJson('/api/auth/me')->assertOk()->assertJsonPath('user.remainingAiOrders', 0);
+        $this->patchJson($uri, ['receiptImages' => $this->payloadWithImages(50)['receiptImages']])
+            ->assertOk();
+        $this->getJson($uri.'/receipt-images')->assertOk()->assertJsonCount(50, 'data');
+    }
+
+    public function test_partial_prepayments_are_applied_only_once_after_a_failed_sync(): void
+    {
+        $user = User::factory()->create(['ai_order_credits' => 10]);
+        $this->withToken($user->createToken('test')->plainTextToken);
+        $this->postJson('/api/travel-orders', $this->payload())->assertCreated();
+        $this->postJson('/api/auth/credits/consume')->assertOk();
+        $this->postJson('/api/auth/credits/consume')->assertOk();
+
+        $uri = '/api/travel-orders/order-client-1';
+        $upgrade = ['premiumReceiptImages' => true];
+        $this->patchJson($uri, $upgrade + ['receiptImages' => $this->payloadWithImages(51)['receiptImages']])
+            ->assertUnprocessable();
+        $this->assertSame(7, $user->refresh()->ai_order_credits);
+        $this->assertDatabaseHas('premium_upgrade_prepayments', ['user_id' => $user->id, 'credits' => 2]);
+        $this->patchJson($uri, $upgrade)->assertOk();
+        $this->assertSame(5, $user->refresh()->ai_order_credits);
+        $this->assertDatabaseCount('premium_upgrade_prepayments', 0);
+    }
+
+    public function test_prepaid_credits_are_capped_and_cannot_be_redeemed_by_a_teammate(): void
+    {
+        $owner = User::factory()->create(['ai_order_credits' => 10]);
+        $member = User::factory()->create();
+        $company = $owner->ownedCompany()->create([
+            'name' => 'Shared Team', 'invite_code' => 'TEAM01', 'share_ai_tokens' => true,
+        ]);
+        $company->members()->attach($member->id, ['role' => 'member']);
+        $ownerToken = $owner->createToken('test')->plainTextToken;
+        $this->withToken($ownerToken)->postJson('/api/travel-orders', $this->payload())->assertCreated();
+        foreach (range(1, 5) as $attempt) {
+            $this->postJson('/api/auth/credits/consume')->assertOk();
+        }
+        $this->assertSame(5, $owner->refresh()->ai_order_credits);
+
+        app('auth')->forgetGuards();
+        $this->withToken($member->createToken('test')->plainTextToken);
+        $this->postJson('/api/travel-orders', ['id' => 'member-order'] + $this->payload())->assertCreated();
+        $this->patchJson('/api/travel-orders/member-order', ['premiumReceiptImages' => true])->assertOk();
+        $this->assertSame(0, $owner->refresh()->ai_order_credits);
+        $this->assertSame(80, $member->refresh()->ai_order_credits);
+        app('auth')->forgetGuards();
+        $this->withToken($ownerToken)->patchJson('/api/travel-orders/order-client-1', [
+            'premiumReceiptImages' => true,
+        ])->assertOk();
+        $this->assertDatabaseCount('premium_upgrade_prepayments', 0);
+    }
+
+    public function test_premium_upgrade_uses_the_shared_company_credit_balance(): void
+    {
+        $owner = User::factory()->create(['ai_order_credits' => 5]);
+        $member = User::factory()->create(['ai_order_credits' => 80]);
+        $company = $owner->ownedCompany()->create([
+            'name' => 'Shared Team', 'invite_code' => 'TEST01', 'share_ai_tokens' => true,
+        ]);
+        $company->members()->attach($member->id, ['role' => 'member']);
+        $this->withToken($member->createToken('test')->plainTextToken);
+        $this->postJson('/api/travel-orders', $this->payload())->assertCreated();
+        $this->assertSame(4, $owner->refresh()->ai_order_credits);
+        $this->patchJson('/api/travel-orders/order-client-1', ['premiumReceiptImages' => true])
+            ->assertOk()->assertJsonPath('data.premiumReceiptImages', true);
+        $this->assertSame(0, $owner->refresh()->ai_order_credits);
+        $this->assertSame(80, $member->refresh()->ai_order_credits);
+    }
+
+    public function test_legacy_images_count_towards_the_premium_limit_without_double_counting(): void
+    {
+        $user = User::factory()->create();
+        $this->withToken($user->createToken('test')->plainTextToken);
+        $payload = $this->payloadWithImages(50);
+        $payload['premiumReceiptImages'] = true;
+        $payload['expenses'][0]['imageData'] = 'image-data-1';
+        $this->postJson('/api/travel-orders', $payload)->assertCreated();
+
+        $payload['expenses'][0]['imageData'] = 'additional-image';
+        $this->patchJson('/api/travel-orders/order-client-1', ['expenses' => $payload['expenses']])
+            ->assertUnprocessable()->assertJsonValidationErrors('receiptImages');
+        $this->getJson('/api/travel-orders/order-client-1/receipt-images')->assertJsonCount(50, 'data');
     }
 
     public function test_user_without_credits_cannot_create_an_order(): void
@@ -409,6 +584,31 @@ class TravelOrderCrudTest extends TestCase
             ->assertJsonPath('data.0.id', 'uploaded-image');
 
         File::delete($absolutePath);
+    }
+
+    private function payloadWithImages(int $count): array
+    {
+        $payload = $this->payload();
+        $payload['expenses'] = [[
+            'id' => 'receipt-1',
+            'category' => 'Smještaj',
+            'description' => 'Hotel',
+            'vendor' => null,
+            'receiptNumber' => null,
+            'date' => '2026-07-20',
+            'amountInEur' => 0,
+            'paymentMethod' => 'Kartica',
+        ]];
+        $payload['receiptImages'] = array_map(
+            fn (int $index): array => [
+                'id' => "image-{$index}",
+                'expenseId' => 'receipt-1',
+                'imageData' => "image-data-{$index}",
+            ],
+            range(1, $count),
+        );
+
+        return $payload;
     }
 
     private function payload(): array
