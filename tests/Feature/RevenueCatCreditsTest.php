@@ -37,18 +37,18 @@ class RevenueCatCreditsTest extends TestCase
         $this->postJson('/api/auth/revenuecat/sync-credits', $payload)
             ->assertOk()
             ->assertJsonPath('data.granted', 20)
-            ->assertJsonPath('data.user.remainingAiOrders', 100);
+            ->assertJsonPath('data.user.remainingAiOrders', 25);
 
         $this->postJson('/api/auth/revenuecat/sync-credits', $payload)
             ->assertOk()
             ->assertJsonPath('data.granted', 0)
-            ->assertJsonPath('data.user.remainingAiOrders', 100);
+            ->assertJsonPath('data.user.remainingAiOrders', 25);
 
         $this->assertDatabaseCount('revenuecat_purchases', 2);
 
         $this->postJson('/api/auth/credits/consume')
             ->assertOk()
-            ->assertJsonPath('data.user.remainingAiOrders', 99);
+            ->assertJsonPath('data.user.remainingAiOrders', 24);
     }
 
     public function test_credit_sync_requires_authentication(): void

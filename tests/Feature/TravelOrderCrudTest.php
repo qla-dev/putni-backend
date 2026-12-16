@@ -23,9 +23,9 @@ class TravelOrderCrudTest extends TestCase
             ->assertCreated()
             ->assertJsonPath('data.order.id', 'order-client-1')
             ->assertJsonPath('data.order.isRoundTrip', true)
-            ->assertJsonPath('data.remainingAiOrders', 79);
+            ->assertJsonPath('data.remainingAiOrders', 4);
 
-        $this->assertSame(79, $user->refresh()->ai_order_credits);
+        $this->assertSame(4, $user->refresh()->ai_order_credits);
 
         $this->withToken($token)
             ->getJson('/api/travel-orders')
@@ -117,7 +117,7 @@ class TravelOrderCrudTest extends TestCase
             ->patchJson('/api/travel-orders/order-client-1', ['premiumReceiptImages' => true])
             ->assertOk()
             ->assertJsonPath('data.premiumReceiptImages', true);
-        $this->assertSame(75, $user->refresh()->ai_order_credits);
+        $this->assertSame(0, $user->refresh()->ai_order_credits);
 
         $response = $this->withToken($token)
             ->post('/api/travel-orders/order-client-1/receipt-images', $upload, ['Accept' => 'application/json'])
@@ -298,7 +298,7 @@ class TravelOrderCrudTest extends TestCase
         $this->postJson('/api/travel-orders', ['id' => 'member-order'] + $this->payload())->assertCreated();
         $this->patchJson('/api/travel-orders/member-order', ['premiumReceiptImages' => true])->assertOk();
         $this->assertSame(0, $owner->refresh()->ai_order_credits);
-        $this->assertSame(80, $member->refresh()->ai_order_credits);
+        $this->assertSame(5, $member->refresh()->ai_order_credits);
         app('auth')->forgetGuards();
         $this->withToken($ownerToken)->patchJson('/api/travel-orders/order-client-1', [
             'premiumReceiptImages' => true,

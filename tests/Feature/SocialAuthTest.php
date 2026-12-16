@@ -29,6 +29,7 @@ class SocialAuthTest extends TestCase
 
         $response->assertOk()
             ->assertJsonPath('user.email', 'employee@example.com')
+            ->assertJsonPath('user.remainingAiOrders', 5)
             ->assertJsonPath('is_new_user', true)
             ->assertJsonStructure(['token']);
 
