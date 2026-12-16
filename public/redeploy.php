@@ -20,6 +20,10 @@ if (PHP_SAPI !== 'cli') {
 }
 
 $baseDir = dirname(__DIR__);
+if (isset($_GET['ota'])) {
+    require $baseDir.'/scripts/ota-staging.php';
+    exit;
+}
 chdir($baseDir);
 putenv('COMPOSER_ALLOW_SUPERUSER=1');
 putenv('COMPOSER_NO_INTERACTION=1');

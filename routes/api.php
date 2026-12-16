@@ -16,7 +16,24 @@ Route::get('health', fn () => response()->json([
     'timestamp' => now()->toIso8601String(),
 ]));
 
-// Empty Expo Updates v1 response for staging connectivity checks.
+Route::get('ota/assets/{hash}', function (string $hash) {
+    $dir = storage_path('app/private/ota-staging');
+    abort_unless(is_file($dir.'/'.$hash), 404);
+    foreach (glob($dir.'/*.json') as $path) {
+        $release = json_decode(file_get_contents($path), true, 32, JSON_THROW_ON_ERROR);
+        foreach ([$release['launchAsset'], ...$release['assets']] as $asset) {
+            if ($asset['hash'] === $hash) {
+                return response()->file($dir.'/'.$hash, [
+                    'Content-Type' => $asset['contentType'],
+                    'X-Content-Type-Options' => 'nosniff',
+                    'Cache-Control' => 'public, max-age=31536000, immutable',
+                ]);
+            }
+        }
+    }
+    abort(404);
+})->where('hash', '[A-Za-z0-9_-]{43}');
+
 Route::get('ota/manifest', function (\Illuminate\Http\Request $request) {
     $headers = ['Cache-Control' => 'no-store'];
     if ($request->header('expo-protocol-version') !== '1') {
@@ -28,10 +45,26 @@ Route::get('ota/manifest', function (\Illuminate\Http\Request $request) {
         return response('', 404, $headers);
     }
 
-    return response()->noContent(204, $headers + [
+    $headers += [
         'expo-protocol-version' => '1',
         'expo-sfv-version' => '0',
-    ]);
+        'Vary' => 'Accept, expo-runtime-version, expo-platform, x-putni-ota-channel',
+    ];
+    $path = storage_path('app/private/ota-staging/active.json');
+    if ($request->header('expo-platform') !== 'android' || !is_file($path)) {
+        return response()->noContent(204, $headers);
+    }
+    $raw = file_get_contents($path);
+    $manifest = json_decode($raw, true, 32, JSON_THROW_ON_ERROR);
+    if ($manifest['runtimeVersion'] !== $request->header('expo-runtime-version')
+        || $manifest['id'] === $request->header('expo-current-update-id')) {
+        return response()->noContent(204, $headers);
+    }
+    $type = $request->prefers(['application/expo+json', 'application/json']);
+    if (!$type || $request->hasHeader('expo-expect-signature')) {
+        return response('', 406, $headers);
+    }
+    return response($raw, 200, $headers + ['Content-Type' => $type]);
 });
 
 Route::prefix('auth')->group(function () {
